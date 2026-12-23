@@ -9,7 +9,7 @@ export async function GET() {
   const token = await getValidGoogleAccessToken();
   const status: AppConfigStatus = {
     geminiConfigured: Boolean(process.env.GEMINI_KEY || process.env.GEMINI_API_KEY),
-    geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    geminiModel: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
     elevenLabsConfigured: Boolean(process.env.ELEVENLABS_KEY),
     voiceIdConfigured: Boolean(process.env.VOICE_ID),
     googleOAuthConfigured: isGoogleOAuthConfigured(),
