@@ -1,14 +1,17 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Brain,
+  CheckCircle2,
   Download,
   KeyRound,
   LogOut,
   Mic,
   Plus,
   Puzzle,
+  Radio,
+  RefreshCw,
   ShieldAlert,
   Smartphone,
   Trash2,
@@ -22,6 +25,37 @@ import type {
   ResponseLanguage,
   UltronPlugin,
 } from "@/lib/types";
+
+interface UltronNativeStatus {
+  bgRunning: boolean;
+  bgStatus: string;
+  batteryOk: boolean;
+  overlayOk: boolean;
+  accessibilityOk: boolean;
+  writeSettingsOk: boolean;
+  callOk: boolean;
+  ttsReady: boolean;
+  mediaVolumePct: number;
+}
+
+interface UltronNativeBridge {
+  isNativeApp?: () => boolean;
+  getStatusJson?: () => string;
+  toggleBg?: () => void;
+  setBgEnabled?: (enabled: boolean) => void;
+  openBatterySetup?: () => void;
+  openOverlaySetup?: () => void;
+  openAccessibilitySetup?: () => void;
+  openWriteSettingsSetup?: () => void;
+  requestCallPermission?: () => void;
+  testSound?: () => void;
+}
+
+function getNativeBridge(): UltronNativeBridge | null {
+  if (typeof window === "undefined") return null;
+  const b = (window as unknown as { UltronAndroid?: UltronNativeBridge }).UltronAndroid;
+  return b && typeof b === "object" ? b : null;
+}
 
 interface SettingsViewProps {
   memory: MemoryState;
@@ -55,7 +89,36 @@ export default function SettingsView({
   const [plgName, setPlgName] = useState("");
   const [plgTrigger, setPlgTrigger] = useState("");
   const [plgInstr, setPlgInstr] = useState("");
+  const [nativeStatus, setNativeStatus] = useState<UltronNativeStatus | null>(null);
+  const [isNative, setIsNative] = useState(false);
   const importRef = useRef<HTMLInputElement | null>(null);
+
+  const readNativeStatus = useCallback(() => {
+    const b = getNativeBridge();
+    if (!b) {
+      setIsNative(false);
+      setNativeStatus(null);
+      return;
+    }
+    setIsNative(true);
+    try {
+      const raw = b.getStatusJson?.();
+      if (raw) setNativeStatus(JSON.parse(raw) as UltronNativeStatus);
+    } catch {
+      // older APK without getStatusJson
+    }
+  }, []);
+
+  useEffect(() => {
+    readNativeStatus();
+    const handler = () => readNativeStatus();
+    window.addEventListener("ultron-native-status", handler);
+    const id = window.setInterval(readNativeStatus, 2500);
+    return () => {
+      window.removeEventListener("ultron-native-status", handler);
+      window.clearInterval(id);
+    };
+  }, [readNativeStatus]);
 
   const addFact = (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,6 +185,132 @@ export default function SettingsView({
           Persistent Memory, Plugins, Voice AI, Proactive 2.0 & Companion Bridge.
         </p>
       </div>
+
+      {/* Background Always-On & Android Setup */}
+      <section className="card">
+        <div className="card-head">
+          <div className="card-title">
+            <Radio size={17} /> Background & Android Setup
+          </div>
+          {isNative && nativeStatus ? (
+            <span className={`badge ${nativeStatus.bgRunning ? "ok" : "off"}`}>
+              {nativeStatus.bgRunning ? "BG ON" : "BG OFF"}
+            </span>
+          ) : (
+            <span className="badge">{isNative ? "APK Ready" : "Web Mode"}</span>
+          )}
+        </div>
+
+        {isNative && nativeStatus ? (
+          <>
+            <div className="toggle-row">
+              <div className="toggle-info">
+                <span className="toggle-label">Background Always-On (&quot;Hey Ultron&quot;)</span>
+                <span className="toggle-sub">{nativeStatus.bgStatus}</span>
+              </div>
+              <button
+                id="settings-bg-toggle-btn"
+                type="button"
+                className={`switch ${nativeStatus.bgRunning ? "on" : ""}`}
+                onClick={() => {
+                  getNativeBridge()?.toggleBg?.();
+                  window.setTimeout(readNativeStatus, 350);
+                }}
+                aria-label="Toggle background always-on listening"
+                aria-pressed={nativeStatus.bgRunning}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="row">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm flex-1"
+                onClick={() => getNativeBridge()?.testSound?.()}
+              >
+                <Volume2 size={14} /> Test Sound ({nativeStatus.mediaVolumePct}%)
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={readNativeStatus}
+                aria-label="Refresh Android status"
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
+
+            <div className="mini-list">
+              {[
+                {
+                  label: "1. Battery Unrestricted",
+                  sub: "Prevents Android from killing Ultron in background",
+                  ok: nativeStatus.batteryOk,
+                  onTap: () => getNativeBridge()?.openBatterySetup?.(),
+                },
+                {
+                  label: "2. Floating Siri Orb",
+                  sub: "Draw over other apps on wake word",
+                  ok: nativeStatus.overlayOk,
+                  onTap: () => getNativeBridge()?.openOverlaySetup?.(),
+                },
+                {
+                  label: "3. Accessibility Voice Control",
+                  sub: "Scroll, tap, back, home, screenshot & lock",
+                  ok: nativeStatus.accessibilityOk,
+                  onTap: () => getNativeBridge()?.openAccessibilitySetup?.(),
+                },
+                {
+                  label: "4. Brightness Control",
+                  sub: "Modify system settings permission",
+                  ok: nativeStatus.writeSettingsOk,
+                  onTap: () => getNativeBridge()?.openWriteSettingsSetup?.(),
+                },
+                {
+                  label: "5. Direct Phone Calls",
+                  sub: "Optional hands-free dialing",
+                  ok: nativeStatus.callOk,
+                  onTap: () => getNativeBridge()?.requestCallPermission?.(),
+                },
+              ].map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  className="fact-item"
+                  style={{
+                    width: "100%",
+                    textAlign: "left",
+                    cursor: "pointer",
+                    borderColor: item.ok
+                      ? "rgba(46, 204, 113, 0.35)"
+                      : "rgba(255, 255, 255, 0.08)",
+                    background: item.ok ? "rgba(46, 204, 113, 0.08)" : "var(--bg)",
+                  }}
+                  onClick={item.onTap}
+                >
+                  <div style={{ flex: 1 }}>
+                    <div className="mini-item-title">{item.label}</div>
+                    <div className="mini-item-sub">{item.sub}</div>
+                  </div>
+                  <CheckCircle2
+                    size={16}
+                    color={item.ok ? "#2ecc71" : "#746367"}
+                    style={{ flexShrink: 0, marginTop: 2 }}
+                  />
+                </button>
+              ))}
+            </div>
+            <div className="mini-item-sub">
+              TTS Engine: <strong>{nativeStatus.ttsReady ? "Ready" : "Initializing…"}</strong> · Media Vol: <strong>{nativeStatus.mediaVolumePct}%</strong>
+            </div>
+          </>
+        ) : (
+          <div className="mini-item-sub">
+            You&apos;re using the browser/PWA version. Install the <strong>Ultron AI Android APK (v3.2+)</strong> to toggle Background Always-On listening, Floating Siri Orb, Accessibility control, and Brightness right from here.
+          </div>
+        )}
+      </section>
 
       {/* Persistent Memory */}
       <section className="card">
