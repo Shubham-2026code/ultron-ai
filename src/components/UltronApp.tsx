@@ -279,14 +279,38 @@ export default function UltronApp() {
       clearInterval(synthTimerRef.current);
       synthTimerRef.current = null;
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
+    if (typeof window !== "undefined") {
+      const bridge = (window as unknown as { UltronAndroid?: { stopSpeaking?: () => void } }).UltronAndroid;
+      bridge?.stopSpeaking?.();
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
     }
     audioLevelRef.current = 0;
     if (coreStateRef.current === "speaking") setCoreState("idle");
   }, []);
 
   const speakWithBrowserFallback = useCallback((text: string) => {
+    // Inside Android WebView, window.speechSynthesis is unsupported — use native Android TTS bridge!
+    if (typeof window !== "undefined") {
+      const bridge = (window as unknown as { UltronAndroid?: { speak?: (t: string) => void } }).UltronAndroid;
+      if (bridge?.speak) {
+        setCoreState("speaking");
+        synthTimerRef.current = setInterval(() => {
+          audioLevelRef.current = 0.36 + Math.random() * 0.5;
+        }, 85);
+        bridge.speak(text);
+        const estMs = Math.max(1800, Math.min(18000, text.length * 68));
+        window.setTimeout(() => {
+          if (synthTimerRef.current) clearInterval(synthTimerRef.current);
+          synthTimerRef.current = null;
+          audioLevelRef.current = 0;
+          if (coreStateRef.current === "speaking") setCoreState("idle");
+        }, estMs);
+        return;
+      }
+    }
+
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
       setCoreState("idle");
       return;
