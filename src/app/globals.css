@@ -993,6 +993,107 @@ a {
   background: rgba(230, 57, 70, 0.08);
 }
 
+/* ==================== v2.0 Modals, Vision, QR, Timer HUD ==================== */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(4, 2, 3, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 12px;
+}
+
+.modal-sheet {
+  width: 100%;
+  max-width: 520px;
+  max-height: 88dvh;
+  overflow-y: auto;
+  padding: 16px;
+  border-radius: 22px;
+  background: #120c0e;
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.6);
+}
+
+.vision-frame {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--radius-md);
+  background: #070506;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vision-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.clip-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.qr-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: #100b0d;
+  border: 1px solid var(--border);
+}
+
+.qr-img {
+  width: 190px;
+  height: 190px;
+  border-radius: 10px;
+}
+
+.timer-hud {
+  flex-shrink: 0;
+  margin: 0 14px 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(230, 57, 70, 0.16);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--font-mono), monospace;
+  font-size: 12px;
+  color: #fff;
+}
+
+.attachment-pill {
+  margin: 0 14px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.hidden-file {
+  display: none;
+}
+
 @media (min-width: 600px) {
   body {
     background: #040304;

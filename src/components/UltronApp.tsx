@@ -2,33 +2,53 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Bot,
   Calendar,
+  Camera,
+  Clipboard,
+  CloudSun,
+  Copy,
   LayoutGrid,
   MessageSquare,
   Mic,
   MicOff,
+  Newspaper,
+  Paperclip,
+  Plane,
+  PlaySquare,
   Radio,
   Send,
   Settings,
   Sparkles,
+  Timer,
+  Trash2,
   TrendingUp,
   Volume2,
   VolumeX,
-  PlaySquare,
+  X,
 } from "lucide-react";
+import { getTimeOfDayGreeting } from "@/lib/actions";
+import { detectEmotionHint, playChime } from "@/lib/audio";
 import {
   DEFAULT_MEMORY,
+  DEFAULT_PLUGINS,
+  type ActiveTimer,
   type AppConfigStatus,
+  type AttachmentPayload,
   type ChatMessage,
   type CoreState,
   type MemoryFact,
   type MemoryState,
+  type SmartReminder,
   type ToolResult,
+  type UltronPlugin,
 } from "@/lib/types";
 import UltronCore from "./UltronCore";
 import ToolCard from "./ToolCard";
 import ToolsView from "./ToolsView";
 import SettingsView from "./SettingsView";
+import VisionModal from "./VisionModal";
+import ClipboardBar from "./ClipboardBar";
 
 type TabId = "core" | "chat" | "tools" | "settings";
 
@@ -62,9 +82,14 @@ const CHAT_STORAGE_KEY = "ultron_chat_v1";
 
 const QUICK_PROMPTS = [
   { label: "Daily Briefing", icon: Sparkles, text: "Give me my daily briefing" },
-  { label: "RELIANCE Stock", icon: TrendingUp, text: "Check RELIANCE stock price" },
+  { label: "Weather", icon: CloudSun, text: "What's the weather right now?" },
+  { label: "Top News", icon: Newspaper, text: "Give me today's top India tech news" },
+  { label: "RELIANCE", icon: TrendingUp, text: "Check RELIANCE stock price" },
+  { label: "Flights", icon: Plane, text: "Find flights from Mumbai to Delhi" },
+  { label: "1m Timer", icon: Timer, text: "Set a 1 minute timer" },
+  { label: "Agent Plan", icon: Bot, text: "Make an autonomous 5-step plan for my next YouTube video" },
   { label: "YouTube Stats", icon: PlaySquare, text: "Show my YouTube channel stats" },
-  { label: "My Meetings", icon: Calendar, text: "List my upcoming meetings" },
+  { label: "Meetings", icon: Calendar, text: "List my upcoming meetings" },
 ];
 
 export default function UltronApp() {
@@ -79,7 +104,14 @@ export default function UltronApp() {
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [notice, setNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [showVision, setShowVision] = useState(false);
+  const [showClipboard, setShowClipboard] = useState(false);
+  const [attachment, setAttachment] = useState<AttachmentPayload | null>(null);
+  const [activeTimer, setActiveTimer] = useState<ActiveTimer | null>(null);
+  const [timerLeft, setTimerLeft] = useState(0);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioLevelRef = useRef<number>(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -112,72 +144,11 @@ export default function UltronApp() {
   const refreshStatus = useCallback(async () => {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as AppConfigStatus;
-        setStatus(data);
-      }
+      if (res.ok) setStatus((await res.json()) as AppConfigStatus);
     } catch {
       // ignore offline
     }
   }, []);
-
-  // Load saved memory, chat history, PWA SW & URL OAuth feedback
-  useEffect(() => {
-    try {
-      const savedMem = localStorage.getItem(MEMORY_STORAGE_KEY);
-      if (savedMem) {
-        setMemory({ ...DEFAULT_MEMORY, ...JSON.parse(savedMem) });
-      }
-      const savedChat = localStorage.getItem(CHAT_STORAGE_KEY);
-      if (savedChat) {
-        setMessages(JSON.parse(savedChat));
-      }
-    } catch {
-      // ignore storage errors
-    }
-
-    // Hydrate from server JSON memory if available & local is empty
-    fetch("/api/memory")
-      .then((r) => r.json())
-      .then((data: { memory?: MemoryState }) => {
-        if (!localStorage.getItem(MEMORY_STORAGE_KEY) && data.memory) {
-          setMemory({ ...DEFAULT_MEMORY, ...data.memory });
-        }
-      })
-      .catch(() => {});
-
-    refreshStatus();
-
-    // Register PWA service worker
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
-
-    // Handle Google OAuth redirect result
-    const params = new URLSearchParams(window.location.search);
-    const g = params.get("google");
-    if (g === "connected") {
-      showNotice("ok", "Google account connected — YouTube & Calendar are live.");
-      window.history.replaceState({}, "", "/");
-    } else if (g === "missing_env") {
-      showNotice("warn", "Add GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET in env first.");
-      window.history.replaceState({}, "", "/");
-    } else if (g === "denied" || g === "error" || g === "invalid_state") {
-      showNotice("warn", "Google sign-in did not complete. Check OAuth redirect URI.");
-      window.history.replaceState({}, "", "/");
-    }
-
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(e as BeforeInstallPromptEvent);
-    };
-    window.addEventListener("beforeinstallprompt", onBeforeInstall);
-    return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
-  }, [refreshStatus, showNotice]);
-
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, tab]);
 
   const updateMemory = useCallback((next: MemoryState) => {
     setMemory(next);
@@ -193,6 +164,111 @@ export default function UltronApp() {
     }).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    try {
+      const savedMem = localStorage.getItem(MEMORY_STORAGE_KEY);
+      if (savedMem) {
+        const parsed = JSON.parse(savedMem) as Partial<MemoryState>;
+        const merged: MemoryState = {
+          ...DEFAULT_MEMORY,
+          ...parsed,
+          facts: Array.isArray(parsed.facts) ? parsed.facts : [],
+          plugins: Array.isArray(parsed.plugins) ? parsed.plugins : DEFAULT_PLUGINS,
+          reminders: Array.isArray(parsed.reminders) ? parsed.reminders : [],
+          watchTopics: Array.isArray(parsed.watchTopics)
+            ? parsed.watchTopics
+            : DEFAULT_MEMORY.watchTopics,
+        };
+        setMemory(merged);
+
+        // Proactive 2.0: surface unconsumed session summary once on next morning/launch
+        if (
+          merged.proactiveEnabled &&
+          merged.pendingSessionSummary &&
+          !merged.pendingSessionSummary.consumed
+        ) {
+          const sum = merged.pendingSessionSummary.summary;
+          if (sum) {
+            showNotice("ok", `Welcome back — ${sum}`);
+          }
+          const consumed: MemoryState = {
+            ...merged,
+            pendingSessionSummary: {
+              ...merged.pendingSessionSummary,
+              consumed: true,
+            },
+          };
+          setMemory(consumed);
+          localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(consumed));
+        }
+      }
+      const savedChat = localStorage.getItem(CHAT_STORAGE_KEY);
+      if (savedChat) setMessages(JSON.parse(savedChat));
+    } catch {
+      // ignore storage errors
+    }
+
+    refreshStatus();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const g = params.get("google");
+    if (g === "connected") {
+      showNotice("ok", "Google connected — YouTube & Calendar are live.");
+      window.history.replaceState({}, "", "/");
+    } else if (g === "missing_env") {
+      showNotice("warn", "Add GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET in env first.");
+      window.history.replaceState({}, "", "/");
+    } else if (g === "denied" || g === "error" || g === "invalid_state") {
+      showNotice("warn", "Google sign-in did not complete. Check Redirect URI.");
+      window.history.replaceState({}, "", "/");
+    }
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+  }, [refreshStatus, showNotice]);
+
+  // Countdown Timer loop + alarm chime
+  useEffect(() => {
+    if (!activeTimer) {
+      setTimerLeft(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((activeTimer.endsAt - Date.now()) / 1000));
+      setTimerLeft(rem);
+      if (rem <= 0) {
+        if (memoryRef.current.chimesEnabled) playChime("alarm");
+        try {
+          navigator.vibrate?.([200, 100, 200]);
+        } catch {
+          // ignore
+        }
+        if ("Notification" in window && Notification.permission === "granted") {
+          new Notification(`Ultron Timer: ${activeTimer.label}`, {
+            body: "Time is up!",
+            icon: "/icons/icon-192.png",
+          });
+        }
+        showNotice("ok", `Timer complete: ${activeTimer.label}`);
+        setActiveTimer(null);
+      }
+    };
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, [activeTimer, showNotice]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, tab]);
+
   const stopSpeaking = useCallback(() => {
     if (audioRef.current) {
       audioRef.current.pause();
@@ -207,9 +283,7 @@ export default function UltronApp() {
       window.speechSynthesis.cancel();
     }
     audioLevelRef.current = 0;
-    if (coreStateRef.current === "speaking") {
-      setCoreState("idle");
-    }
+    if (coreStateRef.current === "speaking") setCoreState("idle");
   }, []);
 
   const speakWithBrowserFallback = useCallback((text: string) => {
@@ -227,12 +301,10 @@ export default function UltronApp() {
     if (preferred) utter.voice = preferred;
     utter.rate = 0.98;
     utter.pitch = 0.85;
-
     setCoreState("speaking");
     synthTimerRef.current = setInterval(() => {
       audioLevelRef.current = 0.35 + Math.random() * 0.52;
     }, 85);
-
     utter.onend = () => {
       if (synthTimerRef.current) clearInterval(synthTimerRef.current);
       synthTimerRef.current = null;
@@ -253,23 +325,18 @@ export default function UltronApp() {
       stopSpeaking();
       const cleaned = text.replace(/[*_`#]/g, "").slice(0, 800);
       if (!cleaned) return;
-
-      // Unlock audio context on mobile gesture path
       try {
         const AC =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext?: typeof AudioContext })
             .webkitAudioContext;
-        if (AC && !audioCtxRef.current) {
-          audioCtxRef.current = new AC();
-        }
+        if (AC && !audioCtxRef.current) audioCtxRef.current = new AC();
         if (audioCtxRef.current?.state === "suspended") {
           audioCtxRef.current.resume().catch(() => {});
         }
       } catch {
         // ignore
       }
-
       setCoreState("speaking");
       try {
         const res = await fetch("/api/tts", {
@@ -277,12 +344,10 @@ export default function UltronApp() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text: cleaned }),
         });
-
         if (!res.ok) {
           speakWithBrowserFallback(cleaned);
           return;
         }
-
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
@@ -301,7 +366,7 @@ export default function UltronApp() {
             dataArr = new Uint8Array(analyser.frequencyBinCount);
           }
         } catch {
-          // fallback to rhythmic envelope if Web Audio node fails on mobile
+          // fallback envelope
         }
 
         synthTimerRef.current = setInterval(() => {
@@ -323,7 +388,6 @@ export default function UltronApp() {
           audioRef.current = null;
           setCoreState("idle");
         };
-
         await audio.play();
       } catch {
         speakWithBrowserFallback(cleaned);
@@ -333,26 +397,34 @@ export default function UltronApp() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, overrideAttachment?: AttachmentPayload | null) => {
+      const att = overrideAttachment !== undefined ? overrideAttachment : attachment;
       const text = rawText.trim();
-      if (!text) return;
+      if (!text && !att) return;
 
       stopSpeaking();
       setInput("");
+      setAttachment(null);
       setLiveTranscript("");
       setCoreState("thinking");
+
+      const emotionHint = memoryRef.current.affectiveDialog
+        ? detectEmotionHint(text)
+        : undefined;
 
       const userMsg: ChatMessage = {
         id: `u_${Date.now()}`,
         role: "user",
-        text,
+        text: text || `Analyze ${att?.name || "attachment"}`,
         timestamp: new Date().toISOString(),
+        attachmentName: att?.name,
+        emotionHint,
       };
 
       const nextHistory = [...messagesRef.current, userMsg];
       setMessages(nextHistory);
       try {
-        localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(nextHistory.slice(-40)));
+        localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(nextHistory.slice(-60)));
       } catch {
         // ignore
       }
@@ -363,40 +435,56 @@ export default function UltronApp() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: text,
-            history: nextHistory.slice(-10),
+            history: nextHistory.slice(-18),
             memory: memoryRef.current,
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            attachment: att,
+            emotionHint,
           }),
         });
 
-        const rawTextRes = await res.text();
+        const rawRes = await res.text();
         let data: {
           reply?: string;
           toolResults?: ToolResult[];
           newFacts?: MemoryFact[];
+          newReminders?: SmartReminder[];
+          newTimers?: ActiveTimer[];
+          newPlugins?: UltronPlugin[];
           demoMode?: boolean;
           error?: string;
         } = {};
         try {
-          data = JSON.parse(rawTextRes);
+          data = JSON.parse(rawRes);
         } catch {
           throw new Error(
-            res.ok
-              ? "Invalid response from server."
-              : `Server returned HTTP ${res.status}.`
+            res.ok ? "Invalid server response." : `Server returned HTTP ${res.status}.`
           );
         }
+        if (!res.ok) throw new Error(data.error || "Could not get response.");
 
-        if (!res.ok) {
-          throw new Error(data.error || "Could not get a response.");
+        // Apply returned side effects into persistent memory & timers
+        const memPatch = { ...memoryRef.current };
+        let memDirty = false;
+        if (data.newFacts?.length) {
+          memPatch.facts = [...memPatch.facts, ...data.newFacts];
+          memDirty = true;
         }
+        if (data.newReminders?.length) {
+          memPatch.reminders = [...data.newReminders, ...memPatch.reminders];
+          memDirty = true;
+        }
+        if (data.newPlugins?.length) {
+          memPatch.plugins = [...memPatch.plugins, ...data.newPlugins];
+          memDirty = true;
+        }
+        if (memDirty) updateMemory(memPatch);
 
-        if (Array.isArray(data.newFacts) && data.newFacts.length > 0) {
-          const merged: MemoryState = {
-            ...memoryRef.current,
-            facts: [...memoryRef.current.facts, ...data.newFacts],
-          };
-          updateMemory(merged);
+        if (data.newTimers?.length) {
+          setActiveTimer(data.newTimers[data.newTimers.length - 1]);
+          if ("Notification" in window && Notification.permission === "default") {
+            Notification.requestPermission().catch(() => {});
+          }
         }
 
         const assistantMsg: ChatMessage = {
@@ -408,30 +496,83 @@ export default function UltronApp() {
           demoMode: data.demoMode,
         };
 
-        const updatedMsgs = [...nextHistory, assistantMsg];
-        setMessages(updatedMsgs);
+        const updated = [...nextHistory, assistantMsg];
+        setMessages(updated);
         try {
-          localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(updatedMsgs.slice(-40)));
+          localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(updated.slice(-60)));
         } catch {
           // ignore
         }
 
-        if (autoSpeak) {
-          await speakText(assistantMsg.text);
-        } else {
-          setCoreState("idle");
-        }
+        if (autoSpeak) await speakText(assistantMsg.text);
+        else setCoreState("idle");
       } catch (err) {
         setCoreState("error");
-        showNotice(
-          "warn",
-          err instanceof Error ? err.message : "Connection error."
-        );
+        showNotice("warn", err instanceof Error ? err.message : "Connection error.");
         window.setTimeout(() => setCoreState("idle"), 1600);
       }
     },
-    [autoSpeak, showNotice, speakText, stopSpeaking, updateMemory]
+    [attachment, autoSpeak, showNotice, speakText, stopSpeaking, updateMemory]
   );
+
+  const handleFilePick = async (file: File) => {
+    try {
+      if (file.type.startsWith("image/")) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || "");
+          setAttachment({
+            kind: "image",
+            name: file.name,
+            mimeType: file.type,
+            dataBase64: dataUrl.split(",")[1] || "",
+          });
+          showNotice("ok", `Image ready: ${file.name}`);
+        };
+        reader.readAsDataURL(file);
+      } else {
+        const textContent = await file.text();
+        setAttachment({
+          kind: "file",
+          name: file.name,
+          mimeType: file.type || "text/plain",
+          textContent: textContent.slice(0, 12000),
+        });
+        showNotice("ok", `File loaded: ${file.name}`);
+      }
+    } catch {
+      showNotice("warn", "Could not read that file.");
+    }
+  };
+
+  const clearChatAndSaveSummary = async () => {
+    const current = messagesRef.current;
+    if (current.length >= 2) {
+      fetch("/api/session-summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: current }),
+      })
+        .then((r) => r.json())
+        .then((d: { summary?: string }) => {
+          if (d.summary) {
+            updateMemory({
+              ...memoryRef.current,
+              pendingSessionSummary: {
+                id: `sum_${Date.now()}`,
+                summary: d.summary,
+                createdAt: new Date().toISOString(),
+                consumed: false,
+              },
+            });
+          }
+        })
+        .catch(() => {});
+    }
+    setMessages([]);
+    localStorage.removeItem(CHAT_STORAGE_KEY);
+    showNotice("ok", "Session saved to memory for next morning.");
+  };
 
   const getSpeechCtor = () => {
     if (typeof window === "undefined") return null;
@@ -445,22 +586,13 @@ export default function UltronApp() {
   const startPushToTalk = useCallback(() => {
     const Ctor = getSpeechCtor();
     if (!Ctor) {
-      showNotice(
-        "warn",
-        "Voice input isn't supported in this browser. Use Chrome on Android or type below."
-      );
+      showNotice("warn", "Voice input requires Chrome on Android or typing below.");
       return;
     }
-
     stopSpeaking();
+    if (memoryRef.current.chimesEnabled) playChime("start");
     try {
       navigator.vibrate?.(18);
-    } catch {
-      // ignore
-    }
-
-    // Pause wake listener during active push-to-talk
-    try {
       wakeRecRef.current?.abort();
     } catch {
       // ignore
@@ -472,7 +604,6 @@ export default function UltronApp() {
     rec.interimResults = true;
     rec.continuous = false;
     pttRecRef.current = rec;
-
     setCoreState("listening");
     setLiveTranscript("");
 
@@ -485,24 +616,22 @@ export default function UltronApp() {
       }
       setLiveTranscript((finalText + interim).trim());
     };
-
     rec.onerror = (ev) => {
       if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        showNotice("warn", "Mic permission denied. Allow microphone & use HTTPS.");
+        showNotice("warn", "Allow microphone permission & open over HTTPS.");
       }
       setCoreState("idle");
     };
-
     rec.onend = () => {
       pttRecRef.current = null;
       const spoken = finalText.trim();
       if (spoken) {
+        if (memoryRef.current.chimesEnabled) playChime("stop");
         sendMessage(spoken);
       } else {
         setCoreState("idle");
       }
     };
-
     try {
       rec.start();
     } catch {
@@ -511,10 +640,7 @@ export default function UltronApp() {
   }, [sendMessage, showNotice, stopSpeaking]);
 
   const handleCoreTap = useCallback(() => {
-    if (coreState === "speaking") {
-      stopSpeaking();
-      return;
-    }
+    if (coreState === "speaking") return stopSpeaking();
     if (coreState === "listening") {
       try {
         pttRecRef.current?.stop();
@@ -527,7 +653,7 @@ export default function UltronApp() {
     startPushToTalk();
   }, [coreState, startPushToTalk, stopSpeaking]);
 
-  // Continuous wake phrase listener ("Hey Ultron")
+  // Wake Phrase ("Hey Ultron") + Proactive Audio chatter gate
   useEffect(() => {
     wakeActiveRef.current = wakeEnabled;
     if (!wakeEnabled) {
@@ -539,14 +665,12 @@ export default function UltronApp() {
       wakeRecRef.current = null;
       return;
     }
-
     const Ctor = getSpeechCtor();
     if (!Ctor) {
       showNotice("warn", 'Wake phrase "Hey Ultron" needs Chrome/Web Speech API.');
       setWakeEnabled(false);
       return;
     }
-
     let cancelled = false;
     const startWakeLoop = () => {
       if (cancelled || !wakeActiveRef.current) return;
@@ -560,15 +684,19 @@ export default function UltronApp() {
         rec.continuous = true;
         rec.interimResults = true;
         wakeRecRef.current = rec;
-
         rec.onresult = (ev) => {
           for (let i = ev.resultIndex; i < ev.results.length; i++) {
             const phrase = ev.results[i][0].transcript.toLowerCase();
             const match = phrase.match(/(?:hey|hi|ok|okay)\s+ultron[, ]*(.*)/i);
             if (match && ev.results[i].isFinal) {
               const trailing = (match[1] || "").trim();
+              // Proactive Audio Gate: ignore tiny accidental noise right after wake word
+              if (memoryRef.current.chimesEnabled) playChime("wake");
               rec.stop();
-              if (trailing) {
+              if (
+                trailing &&
+                (!memoryRef.current.proactiveAudioGate || trailing.split(/\s+/).length >= 2)
+              ) {
                 sendMessage(trailing);
               } else {
                 startPushToTalk();
@@ -577,7 +705,6 @@ export default function UltronApp() {
             }
           }
         };
-
         rec.onerror = (ev) => {
           if (ev.error === "not-allowed") {
             cancelled = true;
@@ -585,19 +712,16 @@ export default function UltronApp() {
             showNotice("warn", "Microphone permission denied for wake word.");
           }
         };
-
         rec.onend = () => {
           if (!cancelled && wakeActiveRef.current) {
             window.setTimeout(startWakeLoop, 600);
           }
         };
-
         rec.start();
       } catch {
         // ignore busy error
       }
     };
-
     startWakeLoop();
     return () => {
       cancelled = true;
@@ -613,26 +737,16 @@ export default function UltronApp() {
     .reverse()
     .find((m) => m.role === "assistant");
 
-  const handleInstallPwa = async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const choice = await installPrompt.userChoice;
-    if (choice.outcome === "accepted") {
-      setInstallPrompt(null);
-      showNotice("ok", "Ultron installed on your home screen.");
-    }
-  };
+  const greeting = getTimeOfDayGreeting(memory.name);
+  const fmtTimer = (s: number) =>
+    `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
   return (
     <div className="app-shell">
       {/* Header */}
       <header className="topbar">
         <div className="brand">
-          <img
-            src="/icons/icon-192.png"
-            alt="Ultron icon"
-            className="brand-mark"
-          />
+          <img src="/icons/icon-192.png" alt="Ultron icon" className="brand-mark" />
           <div className="brand-text">
             <span className="brand-name">ULTRON</span>
             <span className="brand-state">
@@ -648,14 +762,31 @@ export default function UltronApp() {
 
         <div className="topbar-actions">
           <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowVision(true)}
+            aria-label="Visual Awareness (Camera / Screen)"
+            title="Camera / Screen Vision"
+          >
+            <Camera size={16} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowClipboard(true)}
+            aria-label="Clipboard Intelligence"
+            title="Clipboard AI"
+          >
+            <Clipboard size={16} />
+          </button>
+          <button
             id="wake-toggle-btn"
             type="button"
             className={`icon-btn ${wakeEnabled ? "green-active" : ""}`}
             onClick={() => setWakeEnabled((v) => !v)}
-            title='Toggle "Hey Ultron" wake phrase'
             aria-label='Toggle "Hey Ultron" wake phrase'
           >
-            <Radio size={17} />
+            <Radio size={16} />
           </button>
           <button
             id="mute-toggle-btn"
@@ -665,15 +796,14 @@ export default function UltronApp() {
               if (autoSpeak) stopSpeaking();
               setAutoSpeak((v) => !v);
             }}
-            title="Toggle voice output"
             aria-label="Toggle voice output"
           >
-            {autoSpeak ? <Volume2 size={17} /> : <VolumeX size={17} />}
+            {autoSpeak ? <Volume2 size={16} /> : <VolumeX size={16} />}
           </button>
         </div>
       </header>
 
-      {/* Main Scrollable Pane */}
+      {/* Main Pane */}
       <main className="main-pane">
         {notice && (
           <div className={`toast-banner ${notice.kind}`} role="alert">
@@ -713,20 +843,19 @@ export default function UltronApp() {
                   </>
                 ) : (
                   <>
-                    <span className="readout-role">Ready</span>
+                    <span className="readout-role">{greeting.label}</span>
                     <p className="readout-hint">
-                      Tap the glowing core or try a quick command below.
+                      {memory.city ? `${memory.city} · ` : ""}Tap the core, show your camera, or try a quick command.
                     </p>
                   </>
                 )}
               </div>
 
-              {latestAssistant?.toolResults &&
-                latestAssistant.toolResults.length > 0 && (
-                  <div className="core-tool-preview">
-                    <ToolCard result={latestAssistant.toolResults[0]} />
-                  </div>
-                )}
+              {latestAssistant?.toolResults && latestAssistant.toolResults.length > 0 && (
+                <div className="core-tool-preview">
+                  <ToolCard result={latestAssistant.toolResults[0]} />
+                </div>
+              )}
             </div>
 
             <div className="chip-row" aria-label="Quick commands">
@@ -750,19 +879,36 @@ export default function UltronApp() {
 
         {tab === "chat" && (
           <div className="chat-view">
+            {messages.length > 0 && (
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={clearChatAndSaveSummary}
+                >
+                  <Trash2 size={12} /> Save Summary & Clear
+                </button>
+              </div>
+            )}
             {messages.length === 0 ? (
               <div className="empty-state">
                 <MessageSquare size={28} color="#e63946" />
-                <h2>No conversation yet</h2>
+                <h2>{greeting.label}</h2>
                 <p style={{ fontSize: 13 }}>
-                  Tap the mic or type a command — ask for a stock quote, daily
-                  briefing, YouTube ideas, or calendar meetings.
+                  Use voice, camera vision, file upload, or ask for weather, flights, news, code review, or autonomous plans.
                 </p>
               </div>
             ) : (
               messages.map((m) => (
                 <div key={m.id} className={`msg ${m.role}`}>
-                  <div className="msg-bubble">{m.text}</div>
+                  <div className="msg-bubble">
+                    {m.attachmentName && (
+                      <div style={{ fontSize: 10.5, opacity: 0.8, marginBottom: 4 }}>
+                        📎 {m.attachmentName}
+                      </div>
+                    )}
+                    {m.text}
+                  </div>
                   {m.toolResults?.map((tr, i) => (
                     <ToolCard key={`${m.id}_${i}`} result={tr} />
                   ))}
@@ -774,13 +920,26 @@ export default function UltronApp() {
                       })}
                     </span>
                     {m.role === "assistant" && (
-                      <button
-                        type="button"
-                        className="msg-replay"
-                        onClick={() => speakText(m.text)}
-                      >
-                        <Volume2 size={11} /> Speak
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="msg-replay"
+                          onClick={() => speakText(m.text)}
+                        >
+                          <Volume2 size={11} /> Speak
+                        </button>
+                        <button
+                          type="button"
+                          className="msg-replay"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(m.text).catch(() => {});
+                            setCopiedId(m.id);
+                            window.setTimeout(() => setCopiedId(null), 1600);
+                          }}
+                        >
+                          <Copy size={11} /> {copiedId === m.id ? "Copied" : "Copy"}
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -793,9 +952,15 @@ export default function UltronApp() {
         {tab === "tools" && (
           <ToolsView
             status={status}
+            memory={memory}
+            onUpdateMemory={updateMemory}
             onAskUltron={(prompt) => {
               setTab("chat");
               sendMessage(prompt);
+            }}
+            onStartTimer={(t) => {
+              setActiveTimer(t);
+              showNotice("ok", `Timer started: ${t.label}`);
             }}
           />
         )}
@@ -811,19 +976,53 @@ export default function UltronApp() {
             onTestVoice={() =>
               speakText(
                 memory.name
-                  ? `Ultron online, ${memory.name}. Systems nominal.`
-                  : "Ultron online. Voice core and systems are nominal."
+                  ? `Ultron version 2 online, ${memory.name}. All systems nominal.`
+                  : "Ultron version 2 online. Voice core and vision systems are nominal."
               )
             }
             status={status}
             onRefreshStatus={refreshStatus}
             canInstallPwa={Boolean(installPrompt)}
-            onInstallPwa={handleInstallPwa}
+            onInstallPwa={async () => {
+              if (!installPrompt) return;
+              await installPrompt.prompt();
+              const choice = await installPrompt.userChoice;
+              if (choice.outcome === "accepted") {
+                setInstallPrompt(null);
+                showNotice("ok", "Ultron installed on your home screen.");
+              }
+            }}
           />
         )}
       </main>
 
-      {/* Bottom Composer (visible on Core & Chat tabs) */}
+      {/* Active Floating Timer HUD */}
+      {activeTimer && (
+        <div className="timer-hud">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Timer size={14} color="#ff4d5a" /> {activeTimer.label} · {fmtTimer(timerLeft)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveTimer(null)}
+            aria-label="Cancel timer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Pending File / Image Attachment Pill */}
+      {attachment && (
+        <div className="attachment-pill">
+          <span>📎 {attachment.name}</span>
+          <button type="button" onClick={() => setAttachment(null)} aria-label="Remove">
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Composer */}
       {(tab === "core" || tab === "chat") && (
         <div className="composer-wrap">
           <form
@@ -833,6 +1032,25 @@ export default function UltronApp() {
               sendMessage(input);
             }}
           >
+            <button
+              type="button"
+              className="composer-btn"
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Attach file or image"
+            >
+              <Paperclip size={17} />
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".txt,.md,.json,.csv,.js,.ts,.tsx,.py,.html,.css,.log,image/*"
+              className="hidden-file"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) handleFilePick(f);
+                e.target.value = "";
+              }}
+            />
             <button
               id="composer-mic-btn"
               type="button"
@@ -847,14 +1065,14 @@ export default function UltronApp() {
               className="composer-input"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder='Ask Ultron anything…'
+              placeholder="Ask Ultron anything…"
               autoComplete="off"
             />
             <button
               id="composer-send-btn"
               type="submit"
               className="composer-btn send-btn"
-              disabled={!input.trim() || coreState === "thinking"}
+              disabled={(!input.trim() && !attachment) || coreState === "thinking"}
               aria-label="Send message"
             >
               <Send size={16} />
@@ -898,6 +1116,28 @@ export default function UltronApp() {
           <span>Settings</span>
         </button>
       </nav>
+
+      {/* Modals */}
+      {showVision && (
+        <VisionModal
+          onClose={() => setShowVision(false)}
+          onCapture={(att, prompt) => {
+            setShowVision(false);
+            setTab("chat");
+            sendMessage(prompt, att);
+          }}
+        />
+      )}
+      {showClipboard && (
+        <ClipboardBar
+          language={memory.language}
+          onClose={() => setShowClipboard(false)}
+          onSendToChat={(text) => {
+            setTab("chat");
+            setInput(text);
+          }}
+        />
+      )}
     </div>
   );
 }
