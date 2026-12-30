@@ -279,18 +279,29 @@ export default function UltronApp() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, tab]);
 
-  const rearmListeningFast = useCallback((delayMs = 80) => {
-    if (!wakeActiveRef.current) {
-      setCoreState("idle");
-      return;
-    }
-    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-    restartTimerRef.current = setTimeout(() => {
-      if (wakeActiveRef.current && !sendingRef.current) {
-        startContinuousRef.current();
-      }
-    }, delayMs);
+  const setCoreStateSync = useCallback((next: CoreState) => {
+    coreStateRef.current = next;
+    setCoreState(next);
   }, []);
+
+  const rearmListeningFast = useCallback(
+    (delayMs = 80) => {
+      sendingRef.current = false;
+      if (!wakeActiveRef.current) {
+        setCoreStateSync("idle");
+        return;
+      }
+      // Always clear speaking/thinking/error synchronously so startContinuousListening never exits early!
+      setCoreStateSync("idle");
+      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = setTimeout(() => {
+        if (wakeActiveRef.current && !sendingRef.current) {
+          startContinuousRef.current();
+        }
+      }, delayMs);
+    },
+    [setCoreStateSync]
+  );
 
   const stopSpeaking = useCallback(() => {
     if (speakTimeoutRef.current) {
@@ -314,8 +325,8 @@ export default function UltronApp() {
       }
     }
     audioLevelRef.current = 0;
-    if (coreStateRef.current === "speaking") setCoreState("idle");
-  }, []);
+    if (coreStateRef.current === "speaking") setCoreStateSync("idle");
+  }, [setCoreStateSync]);
 
   const speakWithBrowserFallback = useCallback(
     (text: string) => {
@@ -323,7 +334,7 @@ export default function UltronApp() {
       if (typeof window !== "undefined") {
         const bridge = (window as unknown as { UltronAndroid?: { speak?: (t: string) => void } }).UltronAndroid;
         if (bridge?.speak) {
-          setCoreState("speaking");
+          setCoreStateSync("speaking");
           synthTimerRef.current = setInterval(() => {
             audioLevelRef.current = 0.36 + Math.random() * 0.5;
           }, 75);
@@ -334,14 +345,14 @@ export default function UltronApp() {
             if (synthTimerRef.current) clearInterval(synthTimerRef.current);
             synthTimerRef.current = null;
             audioLevelRef.current = 0;
-            rearmListeningFast(80);
+            rearmListeningFast(120);
           }, estMs);
           return;
         }
       }
 
       if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-        rearmListeningFast(100);
+        rearmListeningFast(120);
         return;
       }
       window.speechSynthesis.cancel();
@@ -354,25 +365,29 @@ export default function UltronApp() {
       if (preferred) utter.voice = preferred;
       utter.rate = 1.06;
       utter.pitch = 0.86;
-      setCoreState("speaking");
+      setCoreStateSync("speaking");
       synthTimerRef.current = setInterval(() => {
         audioLevelRef.current = 0.35 + Math.random() * 0.52;
       }, 75);
-      utter.onend = () => {
-        if (synthTimerRef.current) clearInterval(synthTimerRef.current);
-        synthTimerRef.current = null;
-        audioLevelRef.current = 0;
-        rearmListeningFast(80);
-      };
-      utter.onerror = () => {
+      const finish = () => {
+        if (speakTimeoutRef.current) {
+          clearTimeout(speakTimeoutRef.current);
+          speakTimeoutRef.current = null;
+        }
         if (synthTimerRef.current) clearInterval(synthTimerRef.current);
         synthTimerRef.current = null;
         audioLevelRef.current = 0;
         rearmListeningFast(120);
       };
+      utter.onend = finish;
+      utter.onerror = finish;
+      // Safety fallback in case a mobile browser swallows utter.onend
+      const safetyMs = Math.max(2000, Math.min(18000, text.length * 90 + 1500));
+      if (speakTimeoutRef.current) clearTimeout(speakTimeoutRef.current);
+      speakTimeoutRef.current = setTimeout(finish, safetyMs);
       window.speechSynthesis.speak(utter);
     },
-    [rearmListeningFast]
+    [rearmListeningFast, setCoreStateSync]
   );
 
   const speakText = useCallback(
@@ -409,7 +424,7 @@ export default function UltronApp() {
       } catch {
         // ignore
       }
-      setCoreState("speaking");
+      setCoreStateSync("speaking");
       try {
         const res = await fetch("/api/tts", {
           method: "POST",
@@ -452,20 +467,22 @@ export default function UltronApp() {
           }
         }, 55);
 
-        audio.onended = () => {
+        const finishAudio = () => {
           if (synthTimerRef.current) clearInterval(synthTimerRef.current);
           synthTimerRef.current = null;
           audioLevelRef.current = 0;
           URL.revokeObjectURL(url);
           audioRef.current = null;
-          rearmListeningFast(80);
+          rearmListeningFast(120);
         };
+        audio.onended = finishAudio;
+        audio.onerror = finishAudio;
         await audio.play();
       } catch {
         speakWithBrowserFallback(cleaned);
       }
     },
-    [rearmListeningFast, speakWithBrowserFallback, stopSpeaking]
+    [rearmListeningFast, setCoreStateSync, speakWithBrowserFallback, stopSpeaking]
   );
 
   const sendMessage = useCallback(
@@ -478,7 +495,7 @@ export default function UltronApp() {
       setInput("");
       setAttachment(null);
       setLiveTranscript("");
-      setCoreState("thinking");
+      setCoreStateSync("thinking");
 
       const emotionHint = memoryRef.current.affectiveDialog
         ? detectEmotionHint(text)
@@ -585,12 +602,12 @@ export default function UltronApp() {
         sendingRef.current = false;
       } catch (err) {
         sendingRef.current = false;
-        setCoreState("error");
+        setCoreStateSync("error");
         showNotice("warn", err instanceof Error ? err.message : "Connection error.");
         rearmListeningFast(1200);
       }
     },
-    [attachment, autoSpeak, rearmListeningFast, showNotice, speakText, stopSpeaking, updateMemory]
+    [attachment, autoSpeak, rearmListeningFast, setCoreStateSync, showNotice, speakText, stopSpeaking, updateMemory]
   );
 
   const handleFilePick = async (file: File) => {
@@ -689,7 +706,7 @@ export default function UltronApp() {
   const startContinuousListening = useCallback(() => {
     const Ctor = getSpeechCtor();
     if (!Ctor) {
-      setCoreState("idle");
+      setCoreStateSync("idle");
       return;
     }
     if (!wakeActiveRef.current || sendingRef.current) return;
@@ -710,7 +727,7 @@ export default function UltronApp() {
       rec.continuous = true;
       rec.interimResults = true;
       wakeRecRef.current = rec;
-      setCoreState("listening");
+      setCoreStateSync("listening");
       setLiveTranscript("");
 
       rec.onresult = (ev) => {
@@ -742,7 +759,7 @@ export default function UltronApp() {
         if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
           wakeActiveRef.current = false;
           setWakeEnabled(false);
-          setCoreState("idle");
+          setCoreStateSync("idle");
           showNotice("warn", "Allow microphone permission & open over HTTPS for continuous listening.");
           return;
         }
@@ -773,7 +790,7 @@ export default function UltronApp() {
     } catch {
       rearmListeningFast(350);
     }
-  }, [commitSpokenText, rearmListeningFast, showNotice]);
+  }, [commitSpokenText, rearmListeningFast, setCoreStateSync, showNotice]);
 
   useEffect(() => {
     startContinuousRef.current = startContinuousListening;
@@ -796,14 +813,14 @@ export default function UltronApp() {
         } catch {
           // ignore
         }
-        setCoreState("idle");
+        setCoreStateSync("idle");
         showNotice("ok", "Continuous mic paused.");
       } else {
         startContinuousRef.current();
       }
       return next;
     });
-  }, [coreState, rearmListeningFast, showNotice, stopSpeaking]);
+  }, [coreState, rearmListeningFast, setCoreStateSync, showNotice, stopSpeaking]);
 
   // Auto-start continuous listening immediately on launch + keep screen awake (Wake Lock)
   useEffect(() => {
@@ -819,7 +836,7 @@ export default function UltronApp() {
       wakeRecRef.current = null;
       wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
-      if (coreStateRef.current === "listening") setCoreState("idle");
+      if (coreStateRef.current === "listening") setCoreStateSync("idle");
       return;
     }
 
@@ -831,6 +848,19 @@ export default function UltronApp() {
     }
 
     startContinuousListening();
+
+    // Watchdog guarantees continuous listening always resumes cleanly after speaking
+    const watchdogId = window.setInterval(() => {
+      if (
+        wakeActiveRef.current &&
+        !sendingRef.current &&
+        coreStateRef.current === "idle" &&
+        !wakeRecRef.current &&
+        document.visibilityState === "visible"
+      ) {
+        startContinuousListening();
+      }
+    }, 2000);
 
     // First-gesture safety unlock for strict mobile browsers that block cold-load audio/mic
     const onFirstGesture = () => {
@@ -870,6 +900,7 @@ export default function UltronApp() {
     document.addEventListener("visibilitychange", onVis);
 
     return () => {
+      window.clearInterval(watchdogId);
       window.removeEventListener("pointerdown", onFirstGesture);
       document.removeEventListener("visibilitychange", onVis);
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
@@ -882,7 +913,7 @@ export default function UltronApp() {
       wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
     };
-  }, [wakeEnabled, rearmListeningFast, showNotice, startContinuousListening]);
+  }, [wakeEnabled, rearmListeningFast, setCoreStateSync, showNotice, startContinuousListening]);
 
   const latestAssistant = [...messages]
     .reverse()
