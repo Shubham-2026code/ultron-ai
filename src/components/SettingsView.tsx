@@ -590,8 +590,8 @@ export default function SettingsView({
         </div>
         {[
           {
-            label: 'Wake phrase "Hey Ultron"',
-            sub: "Chrome Android/Desktop over HTTPS",
+            label: "Continuous Listening (Auto-Start)",
+            sub: "Starts automatically on open — no tap-to-speak needed",
             on: wakeEnabled,
             toggle: onToggleWake,
           },

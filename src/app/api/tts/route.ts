@@ -18,14 +18,15 @@ export async function POST(request: Request) {
 
   try {
     const body = (await request.json()) as { text?: string };
-    const text = (body.text || "").trim().slice(0, 1200);
+    const text = (body.text || "").trim().slice(0, 1000);
     if (!text) {
       return NextResponse.json({ error: "Missing text for TTS." }, { status: 400 });
     }
 
-    const modelId = process.env.ELEVENLABS_MODEL_ID || "eleven_multilingual_v2";
+    // Use ultra-low-latency Flash v2.5 model by default for near-instant voice playback
+    const modelId = process.env.ELEVENLABS_MODEL_ID || "eleven_flash_v2_5";
     const upstream = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream`,
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?optimize_streaming_latency=4`,
       {
         method: "POST",
         headers: {
@@ -37,9 +38,9 @@ export async function POST(request: Request) {
           text,
           model_id: modelId,
           voice_settings: {
-            stability: 0.45,
+            stability: 0.42,
             similarity_boost: 0.78,
-            style: 0.35,
+            style: 0.25,
             use_speaker_boost: true,
           },
         }),
@@ -64,8 +65,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const audioBuffer = await upstream.arrayBuffer();
-    return new NextResponse(audioBuffer, {
+    return new NextResponse(upstream.body, {
       status: 200,
       headers: {
         "Content-Type": "audio/mpeg",

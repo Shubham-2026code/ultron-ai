@@ -192,19 +192,21 @@ export default function UltronCore({
         : state === "speaking"
           ? "Speaking"
           : state === "error"
-            ? "Retry"
-            : "Tap to Speak";
+            ? "Retrying"
+            : wakeEnabled
+              ? "Active"
+              : "Mic Paused";
 
   const sub =
     state === "listening"
-      ? "Tap to stop"
+      ? "Just speak — hands-free"
       : state === "speaking"
         ? "Tap to interrupt"
         : state === "thinking"
-          ? "Processing"
+          ? "Ultra-fast reply"
           : wakeEnabled
-            ? 'Or say "Hey Ultron"'
-            : "Push-to-talk";
+            ? "Continuous listening"
+            : "Tap to resume";
 
   return (
     <button

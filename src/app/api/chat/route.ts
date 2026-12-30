@@ -617,7 +617,7 @@ export async function POST(request: Request) {
 
     const systemPrompt = [
       `You are Ultron, a futuristic, calm, sharp, deeply capable personal voice AI assistant on mobile.`,
-      `Keep spoken replies concise (1–4 short sentences unless code/research/plan is requested) and natural for TTS.`,
+      `Keep spoken replies ULTRA concise (1–2 short, crisp sentences unless code/research/plan is explicitly requested) and natural for instant TTS playback.`,
       languageRule,
       affectiveBlock,
       `Current time: ${new Date().toISOString()}. Timezone: ${body.timeZone || "Asia/Kolkata"}.`,
@@ -630,8 +630,8 @@ export async function POST(request: Request) {
       .filter(Boolean)
       .join("\n\n");
 
-    // Unlimited-session sliding window (keeps latest 18 turns for fast, rich context)
-    const historyItems = Array.isArray(body.history) ? body.history.slice(-18) : [];
+    // Fast sliding window (latest 10 turns for lowest latency while preserving active context)
+    const historyItems = Array.isArray(body.history) ? body.history.slice(-10) : [];
     const contents: GeminiContent[] = historyItems.map((m) => ({
       role: m.role === "assistant" ? "model" : "user",
       parts: [{ text: m.text }],
@@ -656,7 +656,16 @@ export async function POST(request: Request) {
     contents.push({ role: "user", parts: currentParts });
 
     let finalReply = "";
+    let useFastThinking = true;
     for (let step = 0; step < 5; step++) {
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0.6,
+        maxOutputTokens: 320,
+      };
+      if (useFastThinking) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+
       const res = await fetch(endpoint, {
         method: "POST",
         headers: {
@@ -667,15 +676,18 @@ export async function POST(request: Request) {
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
           tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-          generationConfig: {
-            temperature: 0.65,
-            maxOutputTokens: 700,
-          },
+          generationConfig,
         }),
       });
 
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
+        // Automatically retry once without thinkingConfig if this model rejects it
+        if (res.status === 400 && useFastThinking && /thinking/i.test(errText)) {
+          useFastThinking = false;
+          step -= 1;
+          continue;
+        }
         if (res.status === 429) {
           return NextResponse.json(
             { error: "Gemini API quota exceeded. Please try again shortly." },
