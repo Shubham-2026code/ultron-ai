@@ -630,12 +630,21 @@ export async function POST(request: Request) {
       .filter(Boolean)
       .join("\n\n");
 
-    // Fast sliding window (latest 10 turns for lowest latency while preserving active context)
-    const historyItems = Array.isArray(body.history) ? body.history.slice(-10) : [];
-    const contents: GeminiContent[] = historyItems.map((m) => ({
-      role: m.role === "assistant" ? "model" : "user",
-      parts: [{ text: m.text }],
-    }));
+    // Fast sliding window (latest 10 turns, sanitized for valid non-empty text turns)
+    const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
+    const contents: GeminiContent[] = [];
+    for (const m of rawHistory) {
+      const txt = typeof m?.text === "string" ? m.text.trim() : "";
+      if (!txt) continue;
+      const role: "user" | "model" = m.role === "assistant" ? "model" : "user";
+      if (contents.length === 0 && role !== "user") continue;
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === role) {
+        prev.parts.push({ text: txt });
+      } else {
+        contents.push({ role, parts: [{ text: txt }] });
+      }
+    }
 
     const currentParts: GeminiPart[] = [];
     let promptText = userText || "Analyze the attached content carefully.";
@@ -653,19 +662,20 @@ export async function POST(request: Request) {
       });
     }
 
-    contents.push({ role: "user", parts: currentParts });
+    const lastTurn = contents[contents.length - 1];
+    if (lastTurn && lastTurn.role === "user") {
+      const lastText = lastTurn.parts.map((p) => p.text || "").join(" ").trim();
+      if (lastText === userText || (attachment && lastText === `Analyze ${attachment.name}`)) {
+        lastTurn.parts = currentParts;
+      } else {
+        lastTurn.parts.push(...currentParts);
+      }
+    } else {
+      contents.push({ role: "user", parts: currentParts });
+    }
 
     let finalReply = "";
-    let useFastThinking = true;
     for (let step = 0; step < 5; step++) {
-      const generationConfig: Record<string, unknown> = {
-        temperature: 0.6,
-        maxOutputTokens: 320,
-      };
-      if (useFastThinking) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
-      }
-
       const res = await fetch(endpoint, {
         method: "POST",
         headers: {
@@ -676,18 +686,15 @@ export async function POST(request: Request) {
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
           tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-          generationConfig,
+          generationConfig: {
+            temperature: 0.6,
+            maxOutputTokens: 320,
+          },
         }),
       });
 
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        // Automatically retry once without thinkingConfig if this model rejects it
-        if (res.status === 400 && useFastThinking && /thinking/i.test(errText)) {
-          useFastThinking = false;
-          step -= 1;
-          continue;
-        }
         if (res.status === 429) {
           return NextResponse.json(
             { error: "Gemini API quota exceeded. Please try again shortly." },
