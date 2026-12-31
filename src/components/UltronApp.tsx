@@ -136,6 +136,8 @@ export default function UltronApp() {
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const committedTextRef = useRef<string>("");
   const speechAltsRef = useRef<string[]>([]);
+  const errorStreakRef = useRef<number>(0);
+  const prevLangRef = useRef<string>("");
   const sendingRef = useRef(false);
   const statusRef = useRef<AppConfigStatus | null>(null);
   const coreStateRef = useRef<CoreState>("idle");
@@ -406,12 +408,17 @@ export default function UltronApp() {
   const speakText = useCallback(
     async (text: string) => {
       stopSpeaking();
-      // Pause mic while Ultron talks so it never hears its own voice
-      try {
-        wakeRecRef.current?.abort();
-      } catch {
-        // ignore
+      // Pause mic cleanly while Ultron talks (detach handlers first so abort never triggers restart noise!)
+      const oldRec = wakeRecRef.current;
+      wakeRecRef.current = null;
+      if (oldRec) {
+        oldRec.onresult = null;
+        oldRec.onerror = null;
+        oldRec.onend = null;
+        try { oldRec.abort(); } catch { /* ignore */ }
       }
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
       const cleaned = text.replace(/[*_`#]/g, "").slice(0, 700);
       if (!cleaned) {
         rearmListeningFast(80);
@@ -720,10 +727,13 @@ export default function UltronApp() {
       if (sendingRef.current || coreStateRef.current === "thinking") return;
 
       sendingRef.current = true;
-      try {
-        wakeRecRef.current?.abort();
-      } catch {
-        // ignore
+      const oldRec = wakeRecRef.current;
+      wakeRecRef.current = null;
+      if (oldRec) {
+        oldRec.onresult = null;
+        oldRec.onerror = null;
+        oldRec.onend = null;
+        try { oldRec.abort(); } catch { /* ignore */ }
       }
       setLiveTranscript(cleaned);
       sendMessage(cleaned, undefined, alts);
@@ -737,6 +747,34 @@ export default function UltronApp() {
     return memoryRef.current.language === "hindi" ? "hi-IN" : "en-IN";
   }, []);
 
+  const isNativeBgListening = useCallback((): boolean => {
+    if (typeof window === "undefined") return false;
+    try {
+      const bridge = (
+        window as unknown as { UltronAndroid?: { getStatusJson?: () => string } }
+      ).UltronAndroid;
+      if (!bridge?.getStatusJson) return false;
+      const parsed = JSON.parse(bridge.getStatusJson()) as { bgRunning?: boolean };
+      return Boolean(parsed?.bgRunning);
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const destroyWebRecognizer = useCallback(() => {
+    const old = wakeRecRef.current;
+    wakeRecRef.current = null;
+    if (!old) return;
+    old.onresult = null;
+    old.onerror = null;
+    old.onend = null;
+    try {
+      old.abort();
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const startContinuousListening = useCallback(() => {
     const Ctor = getSpeechCtor();
     if (!Ctor) {
@@ -746,11 +784,16 @@ export default function UltronApp() {
     if (!wakeActiveRef.current || sendingRef.current) return;
     if (coreStateRef.current === "speaking" || coreStateRef.current === "thinking") return;
 
-    try {
-      wakeRecRef.current?.abort();
-    } catch {
-      // ignore
+    // CRITICAL: Inside the Android APK, if native background service (BG ON) is already using the mic,
+    // do NOT start a second competing WebView recognizer — that causes infinite ding-boop mic wars!
+    if (isNativeBgListening()) {
+      destroyWebRecognizer();
+      setCoreStateSync("listening");
+      setLiveTranscript("");
+      return;
     }
+
+    destroyWebRecognizer();
 
     committedTextRef.current = "";
     speechAltsRef.current = [];
@@ -765,13 +808,15 @@ export default function UltronApp() {
       setCoreStateSync("listening");
       setLiveTranscript("");
 
+      let heardSpeechInSession = false;
+
       rec.onresult = (ev) => {
+        if (wakeRecRef.current !== rec) return;
         if (coreStateRef.current === "speaking" || sendingRef.current) return;
         const pluginTriggers = (memoryRef.current.plugins || [])
           .filter((p) => p.enabled)
           .map((p) => p.trigger);
 
-        // Rebuild cleanly from ev.results[0..n-1] to prevent Android Chrome duplicate-word bugs
         const segments: string[] = [];
         let lastAlts: SpeechAlternativeLike[] = [];
         for (let i = 0; i < ev.results.length; i++) {
@@ -780,7 +825,6 @@ export default function UltronApp() {
           const segText = res[0].transcript.trim();
           if (segText) segments.push(segText);
 
-          // Gather alternatives from the latest result for alternate-meaning resolution
           if (i === ev.results.length - 1) {
             const altsArr: SpeechAlternativeLike[] = [];
             for (let k = 0; k < Math.min(res.length || 1, 5); k++) {
@@ -794,7 +838,13 @@ export default function UltronApp() {
         const stitched = segments.join(" ").trim();
         if (!stitched) return;
 
-        // Score the full stitched transcript plus top alternative rewrites of the final segment
+        // Ignore tiny random room-noise single-character blips
+        const cleanedNoiseCheck = stitched.replace(/[^a-zA-Z0-9\u0900-\u097F]/g, "");
+        if (cleanedNoiseCheck.length < 2) return;
+
+        heardSpeechInSession = true;
+        errorStreakRef.current = 0;
+
         const candidates: SpeechAlternativeLike[] = [{ transcript: stitched, confidence: 0.9 }];
         if (lastAlts.length > 1) {
           const prefix = segments.slice(0, -1).join(" ").trim();
@@ -820,7 +870,6 @@ export default function UltronApp() {
         speechAltsRef.current = extras;
         setLiveTranscript(best);
 
-        // Smart adaptive silence window: prevents cutting off mid-sentence while staying snappy
         const waitMs = getAdaptiveSilenceMs(best);
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = setTimeout(() => {
@@ -831,6 +880,7 @@ export default function UltronApp() {
       };
 
       rec.onerror = (ev) => {
+        if (wakeRecRef.current !== rec) return;
         if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
           wakeActiveRef.current = false;
           setWakeEnabled(false);
@@ -838,15 +888,15 @@ export default function UltronApp() {
           showNotice("warn", "Allow microphone permission & open over HTTPS for continuous listening.");
           return;
         }
-        // Fast silent recovery on transient no-speech / network / busy errors
-        if (wakeActiveRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
-          const delay = ev.error === "aborted" ? 180 : 240;
-          rearmListeningFast(delay);
+        // Track consecutive no-speech/errors so Android NEVER enters a loud rapid beep loop!
+        if (ev.error === "no-speech" || ev.error === "aborted" || ev.error === "audio-capture" || ev.error === "network") {
+          errorStreakRef.current = Math.min(errorStreakRef.current + 1, 5);
         }
       };
 
       rec.onend = () => {
-        if (wakeRecRef.current === rec) wakeRecRef.current = null;
+        if (wakeRecRef.current !== rec) return;
+        wakeRecRef.current = null;
         if (silenceTimerRef.current) {
           clearTimeout(silenceTimerRef.current);
           silenceTimerRef.current = null;
@@ -854,52 +904,70 @@ export default function UltronApp() {
         const leftover = committedTextRef.current.trim();
         const leftoverAlts = [...speechAltsRef.current];
         if (leftover && !sendingRef.current && coreStateRef.current !== "speaking") {
+          errorStreakRef.current = 0;
           commitSpokenText(leftover, leftoverAlts);
           return;
         }
         if (wakeActiveRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
-          rearmListeningFast(120);
+          // Gentle backoff when the room is quiet so Android's mic chime never spams continuously!
+          if (!heardSpeechInSession) {
+            errorStreakRef.current = Math.min(errorStreakRef.current + 1, 5);
+          }
+          const backoffMs =
+            errorStreakRef.current === 0
+              ? 350
+              : Math.min(9000, 1800 * errorStreakRef.current);
+          rearmListeningFast(backoffMs);
         }
       };
 
       rec.start();
     } catch {
-      rearmListeningFast(350);
+      errorStreakRef.current = Math.min(errorStreakRef.current + 1, 5);
+      rearmListeningFast(Math.min(8000, 2000 * errorStreakRef.current));
     }
-  }, [commitSpokenText, rearmListeningFast, resolveSpeechLang, setCoreStateSync, showNotice]);
+  }, [commitSpokenText, destroyWebRecognizer, isNativeBgListening, rearmListeningFast, resolveSpeechLang, setCoreStateSync, showNotice]);
 
   useEffect(() => {
     startContinuousRef.current = startContinuousListening;
   }, [startContinuousListening]);
 
-  // Restart live mic automatically when user changes Mic Language in Settings
+  // Restart live mic ONLY when user actually changes Mic Language in Settings (skip initial mount!)
   useEffect(() => {
+    const langKey = `${memory.speechLang || "auto"}:${memory.language}`;
+    if (!prevLangRef.current) {
+      prevLangRef.current = langKey;
+      return;
+    }
+    if (prevLangRef.current === langKey) return;
+    prevLangRef.current = langKey;
     if (
       wakeActiveRef.current &&
       coreStateRef.current === "listening" &&
-      !sendingRef.current
+      !sendingRef.current &&
+      !isNativeBgListening()
     ) {
-      rearmListeningFast(120);
+      errorStreakRef.current = 0;
+      rearmListeningFast(250);
     }
-  }, [memory.speechLang, memory.language, rearmListeningFast]);
+  }, [memory.speechLang, memory.language, isNativeBgListening, rearmListeningFast]);
 
   // Core tap simply interrupts speech or pauses/resumes continuous listening (no push-to-talk needed!)
   const handleCoreTap = useCallback(() => {
     if (coreState === "speaking") {
       stopSpeaking();
-      rearmListeningFast(80);
+      errorStreakRef.current = 0;
+      rearmListeningFast(120);
       return;
     }
     if (coreState === "thinking") return;
     setWakeEnabled((prev) => {
       const next = !prev;
       wakeActiveRef.current = next;
+      errorStreakRef.current = 0;
       if (!next) {
-        try {
-          wakeRecRef.current?.abort();
-        } catch {
-          // ignore
-        }
+        destroyWebRecognizer();
+        if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
         setCoreStateSync("idle");
         showNotice("ok", "Continuous mic paused.");
       } else {
@@ -907,7 +975,7 @@ export default function UltronApp() {
       }
       return next;
     });
-  }, [coreState, rearmListeningFast, setCoreStateSync, showNotice, stopSpeaking]);
+  }, [coreState, destroyWebRecognizer, rearmListeningFast, setCoreStateSync, showNotice, stopSpeaking]);
 
   // Auto-start continuous listening immediately on launch + keep screen awake (Wake Lock)
   useEffect(() => {
@@ -915,12 +983,7 @@ export default function UltronApp() {
     if (!wakeEnabled) {
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      try {
-        wakeRecRef.current?.abort();
-      } catch {
-        // ignore
-      }
-      wakeRecRef.current = null;
+      destroyWebRecognizer();
       wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
       if (coreStateRef.current === "listening") setCoreStateSync("idle");
@@ -928,7 +991,7 @@ export default function UltronApp() {
     }
 
     const Ctor = getSpeechCtor();
-    if (!Ctor) {
+    if (!Ctor && !isNativeBgListening()) {
       showNotice("warn", "Continuous voice needs Chrome (Android/Desktop).");
       setWakeEnabled(false);
       return;
@@ -936,27 +999,28 @@ export default function UltronApp() {
 
     startContinuousListening();
 
-    // Watchdog guarantees continuous listening always resumes cleanly after speaking
-    const watchdogId = window.setInterval(() => {
-      if (
-        wakeActiveRef.current &&
-        !sendingRef.current &&
-        coreStateRef.current === "idle" &&
-        !wakeRecRef.current &&
-        document.visibilityState === "visible"
-      ) {
-        startContinuousListening();
+    // React cleanly when native Android BG service toggles ON/OFF (prevents dual-mic conflict)
+    const onNativeStatus = () => {
+      if (isNativeBgListening()) {
+        destroyWebRecognizer();
+        if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+      } else if (wakeActiveRef.current && !wakeRecRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
+        errorStreakRef.current = 0;
+        rearmListeningFast(250);
       }
-    }, 2000);
+    };
+    window.addEventListener("ultron-native-status", onNativeStatus);
 
     // First-gesture safety unlock for strict mobile browsers that block cold-load audio/mic
     const onFirstGesture = () => {
       if (
         wakeActiveRef.current &&
+        !isNativeBgListening() &&
         !wakeRecRef.current &&
         !sendingRef.current &&
         coreStateRef.current !== "speaking"
       ) {
+        errorStreakRef.current = 0;
         startContinuousListening();
       }
     };
@@ -979,28 +1043,24 @@ export default function UltronApp() {
     const onVis = () => {
       if (document.visibilityState === "visible" && wakeActiveRef.current) {
         requestWakeLock();
-        if (!wakeRecRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
-          rearmListeningFast(120);
+        if (!isNativeBgListening() && !wakeRecRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
+          rearmListeningFast(350);
         }
       }
     };
     document.addEventListener("visibilitychange", onVis);
 
     return () => {
-      window.clearInterval(watchdogId);
+      window.removeEventListener("ultron-native-status", onNativeStatus);
       window.removeEventListener("pointerdown", onFirstGesture);
       document.removeEventListener("visibilitychange", onVis);
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      try {
-        wakeRecRef.current?.abort();
-      } catch {
-        // ignore
-      }
+      destroyWebRecognizer();
       wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
     };
-  }, [wakeEnabled, rearmListeningFast, setCoreStateSync, showNotice, startContinuousListening]);
+  }, [wakeEnabled, destroyWebRecognizer, isNativeBgListening, rearmListeningFast, setCoreStateSync, showNotice, startContinuousListening]);
 
   const latestAssistant = [...messages]
     .reverse()
