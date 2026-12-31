@@ -2,6 +2,8 @@ export type CoreState = "idle" | "listening" | "thinking" | "speaking" | "error"
 
 export type ResponseLanguage = "hinglish" | "english" | "hindi";
 
+export type SpeechLangOption = "auto" | "en-IN" | "hi-IN" | "mr-IN" | "en-US";
+
 export type SearchMode = "search" | "news" | "research" | "price" | "compare";
 
 export type ClipboardAction = "translate" | "summarize" | "explain" | "fix";
@@ -61,6 +63,7 @@ export interface MemoryState {
   projects: string;
   preferences: string;
   language: ResponseLanguage;
+  speechLang?: SpeechLangOption;
   proactiveEnabled: boolean;
   chimesEnabled: boolean;
   proactiveAudioGate: boolean;
@@ -275,6 +278,7 @@ export const DEFAULT_MEMORY: MemoryState = {
   projects: "",
   preferences: "Concise, sharp, voice-friendly replies. Deep, confident tone.",
   language: "hinglish",
+  speechLang: "auto",
   proactiveEnabled: true,
   chimesEnabled: true,
   proactiveAudioGate: true,

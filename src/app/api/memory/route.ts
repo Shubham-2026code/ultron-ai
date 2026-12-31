@@ -28,6 +28,13 @@ export async function PUT(request: Request) {
         body.language === "english" || body.language === "hindi" || body.language === "hinglish"
           ? body.language
           : "hinglish",
+      speechLang:
+        body.speechLang === "en-IN" ||
+        body.speechLang === "hi-IN" ||
+        body.speechLang === "mr-IN" ||
+        body.speechLang === "en-US"
+          ? body.speechLang
+          : "auto",
       facts: Array.isArray(body.facts) ? body.facts.slice(-60) : [],
       plugins: Array.isArray(body.plugins) ? body.plugins.slice(-30) : [],
       reminders: Array.isArray(body.reminders) ? body.reminders.slice(-60) : [],

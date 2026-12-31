@@ -11,6 +11,7 @@ import {
 import { buildMemoryPromptContext } from "@/lib/memory";
 import { fetchNewsHeadlines } from "@/lib/news";
 import { runMultiModeSearch } from "@/lib/search";
+import { repairWithUserContext } from "@/lib/speechNormalize";
 import { fetchStockQuote } from "@/lib/stocks";
 import { fetchWeather } from "@/lib/weather";
 import type {
@@ -547,9 +548,21 @@ export async function POST(request: Request) {
       timeZone?: string;
       attachment?: AttachmentPayload | null;
       emotionHint?: string;
+      speechAlternatives?: string[];
     };
 
-    const userText = (body.message || "").trim();
+    const rawUserText = (body.message || "").trim();
+    const pluginTriggers = (body.memory?.plugins || [])
+      .filter((p) => p.enabled)
+      .map((p) => p.trigger);
+    const userText = rawUserText
+      ? repairWithUserContext(rawUserText, body.memory?.city, pluginTriggers)
+      : "";
+    const speechAlternatives = Array.isArray(body.speechAlternatives)
+      ? body.speechAlternatives
+          .filter((a) => typeof a === "string" && a.trim().length > 0)
+          .slice(0, 4)
+      : [];
     const attachment = body.attachment || null;
     if (!userText && !attachment) {
       return NextResponse.json({ error: "Message is required." }, { status: 400 });
@@ -615,11 +628,24 @@ export async function POST(request: Request) {
         ? `AFFECTIVE DIALOG (detected user tone): ${body.emotionHint}. Adapt your tone smoothly.`
         : "";
 
+    const speechRepairBlock = [
+      `SPEECH & ALTERNATE-MEANING UNDERSTANDING:`,
+      `Input may come from live mobile speech-to-text (Indian English, Hinglish, Hindi, or Marathi accents).`,
+      `Expect homophones, phonetic mishearings, split/merged words, or alternate-meaning substitutions (e.g. "whether"->"weather", "prize"->"price", "volume of"->"volume up", "sent"->"send", "remainder"->"reminder", "real lions"->"Reliance", "chip lune"->"Chiplun", "was app"->"WhatsApp").`,
+      `Always infer the user's true intended meaning from context and memory (city, niche, projects) and act on it directly without complaining about transcription errors.`,
+      speechAlternatives.length > 0
+        ? `Other mic guesses for this utterance: ${speechAlternatives.map((s) => `"${s}"`).join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     const systemPrompt = [
       `You are Ultron, a futuristic, calm, sharp, deeply capable personal voice AI assistant on mobile.`,
       `Keep spoken replies ULTRA concise (1–2 short, crisp sentences unless code/research/plan is explicitly requested) and natural for instant TTS playback.`,
       languageRule,
       affectiveBlock,
+      speechRepairBlock,
       `Current time: ${new Date().toISOString()}. Timezone: ${body.timeZone || "Asia/Kolkata"}.`,
       `Honesty rule: never pretend to have silently changed Android OS brightness/volume/WiFi or updated Steam/Epic unless an external companion webhook is configured; instead give clear helpful instructions or deep links.`,
       `When giving stock quotes or market analysis, always add a brief reminder that it is informational only, not financial advice.`,

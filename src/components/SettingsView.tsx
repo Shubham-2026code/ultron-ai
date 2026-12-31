@@ -23,6 +23,7 @@ import type {
   MemoryFact,
   MemoryState,
   ResponseLanguage,
+  SpeechLangOption,
   UltronPlugin,
 } from "@/lib/types";
 
@@ -396,6 +397,27 @@ export default function SettingsView({
             <option value="hinglish">Hinglish (Hindi + English)</option>
             <option value="english">English</option>
             <option value="hindi">Hindi</option>
+          </select>
+        </div>
+
+        <div className="field">
+          <label htmlFor="mem-speech-lang">Mic Listening Language (Accuracy)</label>
+          <select
+            id="mem-speech-lang"
+            className="select"
+            value={memory.speechLang || "auto"}
+            onChange={(e) =>
+              onUpdateMemory({
+                ...memory,
+                speechLang: e.target.value as SpeechLangOption,
+              })
+            }
+          >
+            <option value="auto">Auto (matches Reply Language)</option>
+            <option value="en-IN">en-IN (Indian English / Hinglish)</option>
+            <option value="hi-IN">hi-IN (Hindi / Hinglish)</option>
+            <option value="mr-IN">mr-IN (Marathi)</option>
+            <option value="en-US">en-US (US English)</option>
           </select>
         </div>
 

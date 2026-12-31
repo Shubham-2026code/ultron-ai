@@ -30,6 +30,11 @@ import {
 import { getTimeOfDayGreeting } from "@/lib/actions";
 import { detectEmotionHint, playChime } from "@/lib/audio";
 import {
+  getAdaptiveSilenceMs,
+  pickBestTranscript,
+  repairWithUserContext,
+} from "@/lib/speechNormalize";
+import {
   DEFAULT_MEMORY,
   DEFAULT_PLUGINS,
   type ActiveTimer,
@@ -52,9 +57,15 @@ import ClipboardBar from "./ClipboardBar";
 
 type TabId = "core" | "chat" | "tools" | "settings";
 
+interface SpeechAlternativeLike {
+  transcript: string;
+  confidence?: number;
+}
+
 interface SpeechRecognitionInstance {
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives?: number;
   lang: string;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
   onerror: ((ev: { error?: string }) => void) | null;
@@ -68,7 +79,8 @@ interface SpeechRecognitionEventLike {
   resultIndex: number;
   results: ArrayLike<{
     isFinal: boolean;
-    0: { transcript: string };
+    length: number;
+    [index: number]: SpeechAlternativeLike;
   }>;
 }
 
@@ -123,6 +135,7 @@ export default function UltronApp() {
   const wakeActiveRef = useRef(true);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const committedTextRef = useRef<string>("");
+  const speechAltsRef = useRef<string[]>([]);
   const sendingRef = useRef(false);
   const statusRef = useRef<AppConfigStatus | null>(null);
   const coreStateRef = useRef<CoreState>("idle");
@@ -486,7 +499,11 @@ export default function UltronApp() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string, overrideAttachment?: AttachmentPayload | null) => {
+    async (
+      rawText: string,
+      overrideAttachment?: AttachmentPayload | null,
+      speechAlts?: string[]
+    ) => {
       const att = overrideAttachment !== undefined ? overrideAttachment : attachment;
       const text = rawText.trim();
       if (!text && !att) return;
@@ -529,6 +546,7 @@ export default function UltronApp() {
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             attachment: att,
             emotionHint,
+            speechAlternatives: speechAlts,
           }),
         });
 
@@ -679,15 +697,25 @@ export default function UltronApp() {
   };
 
   const commitSpokenText = useCallback(
-    (raw: string) => {
+    (raw: string, alts?: string[]) => {
       if (silenceTimerRef.current) {
         clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = null;
       }
       committedTextRef.current = "";
-      let cleaned = raw.trim();
-      // Strip optional leading wake phrase so both direct speech and "Hey Ultron ..." work instantly
-      cleaned = cleaned.replace(/^(?:hey|hi|ok|okay|hello)\s+(?:ultron|altron|oltron)[,.\s]*/i, "").trim();
+      speechAltsRef.current = [];
+      const pluginTriggers = (memoryRef.current.plugins || [])
+        .filter((p) => p.enabled)
+        .map((p) => p.trigger);
+      let cleaned = repairWithUserContext(
+        raw.trim(),
+        memoryRef.current.city,
+        pluginTriggers
+      );
+      // Strip optional leading wake phrase so both direct speech and "Hey Ultron ..." work cleanly
+      cleaned = cleaned
+        .replace(/^(?:hey|hi|ok|okay|hello)\s+(?:ultron|altron|oltron)[,.\s]*/i, "")
+        .trim();
       if (!cleaned || cleaned.length < 2) return;
       if (sendingRef.current || coreStateRef.current === "thinking") return;
 
@@ -698,10 +726,16 @@ export default function UltronApp() {
         // ignore
       }
       setLiveTranscript(cleaned);
-      sendMessage(cleaned);
+      sendMessage(cleaned, undefined, alts);
     },
     [sendMessage]
   );
+
+  const resolveSpeechLang = useCallback((): string => {
+    const pref = memoryRef.current.speechLang || "auto";
+    if (pref !== "auto") return pref;
+    return memoryRef.current.language === "hindi" ? "hi-IN" : "en-IN";
+  }, []);
 
   const startContinuousListening = useCallback(() => {
     const Ctor = getSpeechCtor();
@@ -718,41 +752,82 @@ export default function UltronApp() {
       // ignore
     }
 
-    let localFinal = "";
     committedTextRef.current = "";
+    speechAltsRef.current = [];
 
     try {
       const rec = new Ctor();
-      rec.lang = "en-IN";
+      rec.lang = resolveSpeechLang();
       rec.continuous = true;
       rec.interimResults = true;
+      rec.maxAlternatives = 5;
       wakeRecRef.current = rec;
       setCoreStateSync("listening");
       setLiveTranscript("");
 
       rec.onresult = (ev) => {
         if (coreStateRef.current === "speaking" || sendingRef.current) return;
-        let interim = "";
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const pluginTriggers = (memoryRef.current.plugins || [])
+          .filter((p) => p.enabled)
+          .map((p) => p.trigger);
+
+        // Rebuild cleanly from ev.results[0..n-1] to prevent Android Chrome duplicate-word bugs
+        const segments: string[] = [];
+        let lastAlts: SpeechAlternativeLike[] = [];
+        for (let i = 0; i < ev.results.length; i++) {
           const res = ev.results[i];
-          if (res.isFinal) {
-            localFinal += res[0].transcript + " ";
-          } else {
-            interim += res[0].transcript;
+          if (!res || !res[0]?.transcript) continue;
+          const segText = res[0].transcript.trim();
+          if (segText) segments.push(segText);
+
+          // Gather alternatives from the latest result for alternate-meaning resolution
+          if (i === ev.results.length - 1) {
+            const altsArr: SpeechAlternativeLike[] = [];
+            for (let k = 0; k < Math.min(res.length || 1, 5); k++) {
+              const alt = res[k];
+              if (alt?.transcript) altsArr.push(alt);
+            }
+            lastAlts = altsArr;
           }
         }
-        const combined = (localFinal + interim).trim();
-        if (!combined) return;
-        committedTextRef.current = combined;
-        setLiveTranscript(combined);
 
-        // Ultra-fast 650ms silence auto-commit: fires immediately once you pause!
+        const stitched = segments.join(" ").trim();
+        if (!stitched) return;
+
+        // Score the full stitched transcript plus top alternative rewrites of the final segment
+        const candidates: SpeechAlternativeLike[] = [{ transcript: stitched, confidence: 0.9 }];
+        if (lastAlts.length > 1) {
+          const prefix = segments.slice(0, -1).join(" ").trim();
+          for (let k = 1; k < lastAlts.length; k++) {
+            const altFull = prefix
+              ? `${prefix} ${lastAlts[k].transcript.trim()}`
+              : lastAlts[k].transcript.trim();
+            candidates.push({
+              transcript: altFull,
+              confidence: lastAlts[k].confidence,
+            });
+          }
+        }
+
+        const { best, extras } = pickBestTranscript(
+          candidates,
+          memoryRef.current.city,
+          pluginTriggers
+        );
+        if (!best) return;
+
+        committedTextRef.current = best;
+        speechAltsRef.current = extras;
+        setLiveTranscript(best);
+
+        // Smart adaptive silence window: prevents cutting off mid-sentence while staying snappy
+        const waitMs = getAdaptiveSilenceMs(best);
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = setTimeout(() => {
           const ready = committedTextRef.current.trim();
-          localFinal = "";
-          if (ready) commitSpokenText(ready);
-        }, 650);
+          const readyAlts = [...speechAltsRef.current];
+          if (ready) commitSpokenText(ready, readyAlts);
+        }, waitMs);
       };
 
       rec.onerror = (ev) => {
@@ -765,7 +840,7 @@ export default function UltronApp() {
         }
         // Fast silent recovery on transient no-speech / network / busy errors
         if (wakeActiveRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
-          const delay = ev.error === "aborted" ? 180 : 220;
+          const delay = ev.error === "aborted" ? 180 : 240;
           rearmListeningFast(delay);
         }
       };
@@ -777,8 +852,9 @@ export default function UltronApp() {
           silenceTimerRef.current = null;
         }
         const leftover = committedTextRef.current.trim();
+        const leftoverAlts = [...speechAltsRef.current];
         if (leftover && !sendingRef.current && coreStateRef.current !== "speaking") {
-          commitSpokenText(leftover);
+          commitSpokenText(leftover, leftoverAlts);
           return;
         }
         if (wakeActiveRef.current && !sendingRef.current && coreStateRef.current !== "speaking") {
@@ -790,11 +866,22 @@ export default function UltronApp() {
     } catch {
       rearmListeningFast(350);
     }
-  }, [commitSpokenText, rearmListeningFast, setCoreStateSync, showNotice]);
+  }, [commitSpokenText, rearmListeningFast, resolveSpeechLang, setCoreStateSync, showNotice]);
 
   useEffect(() => {
     startContinuousRef.current = startContinuousListening;
   }, [startContinuousListening]);
+
+  // Restart live mic automatically when user changes Mic Language in Settings
+  useEffect(() => {
+    if (
+      wakeActiveRef.current &&
+      coreStateRef.current === "listening" &&
+      !sendingRef.current
+    ) {
+      rearmListeningFast(120);
+    }
+  }, [memory.speechLang, memory.language, rearmListeningFast]);
 
   // Core tap simply interrupts speech or pauses/resumes continuous listening (no push-to-talk needed!)
   const handleCoreTap = useCallback(() => {
