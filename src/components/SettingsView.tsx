@@ -612,8 +612,8 @@ export default function SettingsView({
         </div>
         {[
           {
-            label: "Continuous Listening (Auto-Start)",
-            sub: "Starts automatically on open — no tap-to-speak needed",
+            label: "Continuous Listening",
+            sub: "Remembers your setting · pauses quietly on silence to stop Android beeps",
             on: wakeEnabled,
             toggle: onToggleWake,
           },
